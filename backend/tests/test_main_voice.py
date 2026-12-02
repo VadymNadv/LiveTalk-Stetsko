@@ -71,27 +71,54 @@ class FakeRVC:
         return 0.42
 
 
-def test_rvc_used_when_persona_has_model(main, tmp_path, monkeypatch):
-    fake = FakeRVC()
-    monkeypatch.setattr(main, "rvc", fake)
-    raw, out = tmp_path / "raw.wav", tmp_path / "out.wav"
-    _wav(raw)
-    vc = VoiceConfig("mykyta", 1.0, rvc_model=tmp_path / "m.pth", rvc_pitch=2)
-    t = {}
-    assert main._postprocess_voice(str(raw), str(out), vc, t)
-    assert fake.calls[0]["pitch"] == 2 and fake.calls[0]["model"].endswith("m.pth")
-    assert t["rvc"] == 0.42
-    assert out.exists() and not raw.exists()  # сирий файл прибрано
+def _fake_tts(main, monkeypatch):
+    def tts(text, path, voice="mykyta"):
+        _wav(path)
+        return True
+    monkeypatch.setattr(main, "_tts_sentence", tts)
 
 
 @pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="потрібен ffmpeg")
-def test_rvc_failure_falls_back_to_ffmpeg(main, tmp_path, monkeypatch):
-    monkeypatch.setattr(main, "rvc", FakeRVC(fail=True))
+def test_rvc_applied_per_sentence(main, tmp_path, monkeypatch):
+    fake = FakeRVC()
+    monkeypatch.setattr(main, "rvc", fake)
+    _fake_tts(main, monkeypatch)
+    vc = VoiceConfig("mykyta", 1.0, rvc_model=tmp_path / "m.pth", rvc_pitch=2)
+    t = {}
+    part = tmp_path / "part00.wav"
+    assert main._voice_sentence("Речення.", str(part), vc, t)
+    assert fake.calls[0]["pitch"] == 2 and fake.calls[0]["model"].endswith("m.pth")
+    assert t["rvc"] == 0.42
+    with wave.open(str(part)) as w:  # приведено до спільного формату для склейки
+        assert w.getframerate() == main.RVC_SAMPLE_RATE and w.getsampwidth() == 2
+    assert sorted(p.name for p in tmp_path.iterdir() if p.suffix == ".wav") == ["part00.wav"]  # проміжні прибрано
+
+    # після склейки речень голос уже перетворено — postprocess лише переносить файл
     raw, out = tmp_path / "raw.wav", tmp_path / "out.wav"
-    _wav(raw)
+    shutil.copy(part, raw)
+    assert main._postprocess_voice(str(raw), str(out), vc, t)
+    assert out.exists() and not raw.exists() and len(fake.calls) == 1
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="потрібен ffmpeg")
+def test_rvc_failure_keeps_plain_tts_sentence(main, tmp_path, monkeypatch):
+    monkeypatch.setattr(main, "rvc", FakeRVC(fail=True))
+    _fake_tts(main, monkeypatch)
     vc = VoiceConfig("mykyta", 1.0, rvc_model=tmp_path / "m.pth")
-    assert main._postprocess_voice(str(raw), str(out), vc)
-    assert out.stat().st_size > 0
+    t = {}
+    part = tmp_path / "part00.wav"
+    assert main._voice_sentence("Речення.", str(part), vc, t)
+    assert t["rvc_failed"] == 1 and part.stat().st_size > 0
+
+
+def test_without_rvc_sentence_is_plain_tts(main, tmp_path, monkeypatch):
+    monkeypatch.setattr(main, "rvc", None)
+    _fake_tts(main, monkeypatch)
+    vc = VoiceConfig("mykyta", 1.0, rvc_model=tmp_path / "m.pth")
+    part = tmp_path / "part00.wav"
+    assert main._voice_sentence("Речення.", str(part), vc, {})
+    with wave.open(str(part)) as w:
+        assert w.getframerate() == 22050  # без RVC — сирий TTS, тон знизить postprocess
 
 
 @pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="потрібен ffmpeg")

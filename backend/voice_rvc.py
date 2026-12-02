@@ -53,6 +53,8 @@ class RVCWorker:
         if self.warmup_model:
             cmd += ["--warmup-model", self.warmup_model]
         env = dict(os.environ, PYTHONUNBUFFERED="1", PYTHONUTF8="1", MPLBACKEND="Agg")
+        # менше фрагментації відеопам'яті — коли її впритул, це рятує від CUDA out of memory
+        env.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
         # ffmpeg.exe з Applio на Windows
         env["PATH"] = str(self.applio_dir) + os.pathsep + env.get("PATH", "")
         self._proc = subprocess.Popen(

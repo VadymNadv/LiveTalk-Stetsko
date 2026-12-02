@@ -21,6 +21,8 @@ ollama==0.6.2
 
 # TTS
 ukrainian-tts==6.0.2
+# потрібен ukrainian-tts, але не вказаний у його залежностях
+six
 
 # Аудіо
 numpy

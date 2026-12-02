@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import contextlib
 import json
 import os
 import re
@@ -68,8 +69,8 @@ rvc: RVCWorker | None = None
 _tts_lock = threading.Lock()
 
 
-def _rvc_models_in_personas() -> list[Path]:
-    models = []
+def _rvc_voices_in_personas() -> list[VoiceConfig]:
+    voices = []
     for f in sorted(PERSONAS_DIR.glob("*.json")):
         try:
             vc = voice_config(json.loads(f.read_text(encoding="utf-8")), RVC_MODELS_DIR, TTS_VOICE, TTS_PITCH)
@@ -77,8 +78,30 @@ def _rvc_models_in_personas() -> list[Path]:
             print(f"⚠️ {f.name}: {e}")
             continue
         if vc.uses_rvc:
-            models.append(vc.rvc_model)
-    return models
+            voices.append(vc)
+    return voices
+
+
+def _warmup_rvc(worker: RVCWorker, vc: VoiceConfig) -> None:
+    """Перше перетворення вантажить index (~0.5 ГБ), rmvpe і contentvec — це десятки секунд.
+    Робимо його при старті, щоб не чекав перший відвідувач."""
+    if tts_model is None:
+        return
+    raw, out = str(OUTPUT_DIR / "_rvc_warm_in.wav"), str(OUTPUT_DIR / "_rvc_warm_out.wav")
+    try:
+        if _tts_sentence("Доброго дня, радий вас бачити.", raw, voice=vc.tts_voice):
+            t = time.perf_counter()
+            worker.convert(raw, out, model=str(vc.rvc_model), index=str(vc.rvc_index or ""), pitch=vc.rvc_pitch,
+                           index_rate=vc.rvc_index_rate, protect=vc.rvc_protect)
+            print(f"   RVC прогрітий за {time.perf_counter() - t:.1f}с")
+    except RVCError as e:
+        print(f"⚠️ Прогрів RVC: {e}")
+    finally:
+        for p in (raw, out):
+            try:
+                os.remove(p)
+            except OSError:
+                pass
 
 
 def _start_rvc() -> None:
@@ -86,8 +109,8 @@ def _start_rvc() -> None:
     if RVC_ENABLED in ("0", "false", "no", "off"):
         print("ℹ️ RVC вимкнено (RVC_ENABLED=0)")
         return
-    models = _rvc_models_in_personas()
-    if not models:
+    voices = _rvc_voices_in_personas()
+    if not voices:
         print("ℹ️ Жодна персона не має RVC-моделі — RVC не запускаю")
         return
     py = Path(os.getenv("APPLIO_PYTHON")) if os.getenv("APPLIO_PYTHON") else find_applio_python(APPLIO_DIR)
@@ -95,11 +118,12 @@ def _start_rvc() -> None:
         print(f"⚠️ Applio не знайдено в {APPLIO_DIR} — голос постаті (RVC) недоступний, буде звичайний TTS.")
         print("   Встанови: training\\rvc\\install_applio.ps1 або вкажи APPLIO_DIR у .env")
         return
-    print(f"⏳ Запускаю RVC ({APPLIO_DIR}), прогріваю {models[0].name}...")
+    print(f"⏳ Запускаю RVC ({APPLIO_DIR}), прогріваю {voices[0].rvc_model.name}...")
     try:
-        worker = RVCWorker(APPLIO_DIR, python=py, warmup_model=str(models[0]))
+        worker = RVCWorker(APPLIO_DIR, python=py, warmup_model=str(voices[0].rvc_model))
         worker.start()
         rvc = worker
+        _warmup_rvc(worker, voices[0])
         print(f"✅ RVC готовий ({worker.device})")
     except RVCError as e:
         print(f"⚠️ RVC: {e} — буде звичайний TTS")
@@ -112,7 +136,8 @@ def load_models():
         print("⚠️ CUDA недоступна — все працюватиме на CPU, повільно. Перевір збірку torch (див. README).")
 
     print("⏳ Завантажую STT...")
-    stt = SpeechToText(DEVICE)
+    # STT_DEVICE=cpu звільняє ~1–1.5 ГБ відеопам'яті (Whisper small на CPU — 1–2 с на фразу)
+    stt = SpeechToText(os.getenv("STT_DEVICE") or DEVICE)
     print(f"✅ STT: {stt.engine} ({stt.model_size}), прогрів {stt.warmup():.1f}с")
 
     print(f"⏳ Перевіряю Ollama ({OLLAMA_MODEL})...")
@@ -140,7 +165,10 @@ def load_models():
     print(f"⏳ Завантажую Ukrainian TTS ({DEVICE})...")
     try:
         from ukrainian_tts.tts import TTS
-        tts_model = TTS(cache_folder=str(TTS_MODEL_DIR), device=DEVICE)
+        # config.yaml моделі посилається на feats_stats.npz відносним шляхом — ESPnet шукає його
+        # в поточній папці, тому створюємо модель, тимчасово перейшовши в папку з вагами
+        with contextlib.chdir(TTS_MODEL_DIR):
+            tts_model = TTS(cache_folder=str(TTS_MODEL_DIR), device=DEVICE)
         warm = str(OUTPUT_DIR / "_warmup.wav")
         _tts_sentence("Слава Україні.", warm)
         os.remove(warm)
@@ -150,6 +178,26 @@ def load_models():
         tts_model = None
 
     _start_rvc()
+    _warmup_llm()
+
+
+def _warmup_llm() -> None:
+    """Перше справжнє питання (довгий промпт з матеріалами) Ollama обробляє в рази довше за наступні.
+    Проганяємо такий промпт при старті — уже ПІСЛЯ TTS і RVC, коли пам'ять відеокарти розподілена."""
+    persona = load_persona(os.getenv("WARMUP_PERSONA", "stetsko"))
+    if persona is None:
+        return
+    t = time.perf_counter()
+    try:
+        ollama.chat(
+            model=OLLAMA_MODEL,
+            messages=_build_messages(persona, [], "Розкажіть коротко про себе."),
+            options={"num_predict": 1, "num_ctx": LLM_NUM_CTX},
+            keep_alive=OLLAMA_KEEP_ALIVE,
+        )
+        print(f"✅ LLM прогріта на промпті «{persona['id']}» за {time.perf_counter() - t:.1f}с")
+    except Exception as e:
+        print(f"⚠️ Прогрів LLM: {e}")
 
 
 def cleanup_old_files():
@@ -235,21 +283,56 @@ def _tts_sentence(text: str, path: str, voice: str = TTS_VOICE) -> bool:
         return False
 
 
+RVC_SAMPLE_RATE = 44100  # спільний формат речень після RVC, щоб їх можна було склеїти
+
+
+def _to_pcm(src: str, dst: str) -> None:
+    """Будь-який wav (RVC віддає 40/48 кГц, можливо float) -> 16-біт моно 44.1 кГц."""
+    cmd = ["ffmpeg", "-y", "-loglevel", "error", "-i", src,
+           "-ac", "1", "-ar", str(RVC_SAMPLE_RATE), "-c:a", "pcm_s16le", dst]
+    subprocess.run(cmd, capture_output=True, check=True)
+
+
+def _voice_sentence(text: str, path: str, vc: VoiceConfig, timings: dict) -> bool:
+    """Одне речення: TTS, а з RVC — одразу й перетворення голосу. Працює паралельно з генерацією LLM,
+    і RVC отримує коротке аудіо замість усієї відповіді (менше пам'яті відеокарти)."""
+    if not (vc.uses_rvc and rvc is not None):
+        return _tts_sentence(text, path, voice=vc.tts_voice)
+    raw = path + ".tts.wav"
+    conv = path + ".rvc.wav"
+    if not _tts_sentence(text, raw, voice=vc.tts_voice):
+        return False
+    try:
+        try:
+            secs = rvc.convert(raw, conv, model=str(vc.rvc_model), index=str(vc.rvc_index or ""),
+                               pitch=vc.rvc_pitch, index_rate=vc.rvc_index_rate, protect=vc.rvc_protect)
+            timings["rvc"] = timings.get("rvc", 0.0) + secs
+            _to_pcm(conv, path)
+        except RVCError as e:
+            print(f"⚠️ RVC: {e} — це речення звичайним TTS")
+            timings["rvc_failed"] = timings.get("rvc_failed", 0) + 1
+            _to_pcm(raw, path)
+        return os.path.getsize(path) > 0
+    except Exception as e:
+        print(f"Обробка голосу: {e}")
+        return False
+    finally:
+        for p in (raw, conv):
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+
+
 def _postprocess_voice(raw_path: str, output_path: str, vc: VoiceConfig, timings: dict | None = None) -> bool:
     """Голос постаті: RVC (тембр навченої моделі), а якщо його нема або він впав —
     ffmpeg-пониження тону + бас. asetrate бере реальну частоту файлу (ukrainian-tts віддає 22050 Гц),
     atempo повертає початковий темп."""
     try:
         if vc.uses_rvc and rvc is not None:
-            try:
-                secs = rvc.convert(raw_path, output_path, model=str(vc.rvc_model),
-                                   index=str(vc.rvc_index or ""), pitch=vc.rvc_pitch,
-                                   index_rate=vc.rvc_index_rate, protect=vc.rvc_protect)
-                if timings is not None:
-                    timings["rvc"] = secs
-                return True
-            except RVCError as e:
-                print(f"⚠️ RVC: {e} — віддаю звичайний TTS")
+            # голос уже перетворено по реченнях у _voice_sentence
+            os.replace(raw_path, output_path)
+            return os.path.getsize(output_path) > 0
         with wave.open(raw_path, "rb") as w:
             sr = w.getframerate()
         pitch = vc.tts_pitch
@@ -410,15 +493,17 @@ async def websocket_dialog(websocket: WebSocket, persona_id: str):
                             {"type": "status", "message": "🎤 Синтезую голос..."}):
                     asyncio.run_coroutine_threadsafe(websocket.send_json(msg), loop)
 
+            rvc_timings: dict = {}
             try:
                 reply = await asyncio.to_thread(
                     generate_reply,
                     _build_messages(persona, conversation_history, user_text),
                     _llm_stream,
-                    partial(_tts_sentence, voice=vc.tts_voice),
+                    partial(_voice_sentence, vc=vc, timings=rvc_timings),
                     tts_path + ".raw.wav",
                     on_text=_on_text,
                 )
+                reply.timings.update(rvc_timings)
             except Exception as e:
                 print(f"LLM помилка: {e}")
                 await websocket.send_json({"type": "error", "message": "Не вдалося отримати відповідь від LLM."})

@@ -76,12 +76,14 @@ def generate_video_from_pool(audio_path: str, output_path: str, persona_id: str 
     # 2. Фільтр FFmpeg
     inputs, chains, labels = [], [], []
     for idx, (path, speed, reverse) in enumerate(segments):
-        inputs += ["-i", str(path)]
+        inputs += ["-threads", "1", "-i", str(path)]  # кліпи крихітні; без цього ffmpeg плодить потоки на кожен
         f = f"[{idx}:v]"
         f += "reverse," if reverse else ""
         f += (
             f"setpts=PTS/{speed},"
-            f"scale={TARGET_W}:{TARGET_H},setsar=1,fps={TARGET_FPS},format=yuv420p"
+            # без спотворення пропорцій: заповнюємо кадр і обрізаємо зайве по краях
+            f"scale={TARGET_W}:{TARGET_H}:force_original_aspect_ratio=increase,crop={TARGET_W}:{TARGET_H},"
+            f"setsar=1,fps={TARGET_FPS},format=yuv420p"
             f"[v{idx}]"
         )
         chains.append(f)
