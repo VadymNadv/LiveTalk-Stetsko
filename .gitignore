@@ -1,0 +1,79 @@
+# ── Python ──────────────────────────────────────────
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+
+# Віртуальні середовища
+.venv/
+venv/
+venv*/
+env/
+
+# ── Node / Next.js ──────────────────────────────────
+node_modules/
+frontend/.next/
+frontend/out/
+*.tsbuildinfo
+npm-debug.log*
+
+# ── Секрети ─────────────────────────────────────────
+.env
+.env.*
+!.env.example
+
+# ── IDE / OS ────────────────────────────────────────
+.idea/
+.vscode/
+Thumbs.db
+desktop.ini
+.DS_Store
+
+# ── Ваги моделей ────────────────────────────────────
+# ukrainian-tts автоматично качає їх у поточну робочу папку
+/model.pth
+/config.yaml
+/feats_stats.npz
+/spk_xvector.ark
+/backend/model.pth
+/backend/config.yaml
+/backend/feats_stats.npz
+/backend/spk_xvector.ark
+backend/models/
+*.pth
+*.pt
+*.ckpt
+*.safetensors
+
+# SadTalker — сторонній репозиторій, клонується за README
+sadtalker/
+
+# ── Згенеровані / користувацькі дані ────────────────
+backend/output/
+backend/uploads/
+backend/tmp_input/
+tmp_render/
+warmup_cache/
+
+# Тестові аудіо/відео в корені та backend
+/test*.wav
+/backend/test*.wav
+/backend/test*.mp4
+
+# ── Сміття ──────────────────────────────────────────
+_to_delete/
+/[{]backend,frontend/
+/Нова папка/
+
+# ── Голосові дані ───────────────────────────────────
+# оригінальні записи й нарізаний датасет — важкі, права не наші; exclude.json — трекаємо
+voice_data/**/raw/
+voice_data/**/dataset/
+voice_data/**/rvc_tests/
+
+# Файли, які застосунок Claude зберігає в папку проєкту
+Claude outputs/
+
+training/rvc/logs/
+server_package/

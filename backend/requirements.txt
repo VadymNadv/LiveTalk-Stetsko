@@ -1,0 +1,28 @@
+# Python 3.11
+#
+# torch / torchaudio ставляться ОКРЕМО під вашу CUDA, напр.:
+#   pip install torch torchaudio --index-url https://download.pytorch.org/whl/cu128
+# Без цього pip поставить CPU-збірку, і Whisper буде дуже повільним.
+
+fastapi==0.141.1
+uvicorn[standard]==0.52.4
+websockets==17.1
+python-multipart==0.0.32
+python-dotenv==1.2.3
+aiofiles==25.1.0
+
+# STT: faster-whisper — основний (в 2-4 рази швидший), openai-whisper — запасний,
+# якщо ctranslate2 не знайде CUDA-бібліотеки
+faster-whisper==1.1.1
+openai-whisper==20250625
+
+# LLM (потрібен запущений Ollama: https://ollama.com)
+ollama==0.6.2
+
+# TTS
+ukrainian-tts==6.0.2
+
+# Аудіо
+numpy
+
+# Системні залежності (не pip): ffmpeg і ffprobe мають бути в PATH
