@@ -59,6 +59,19 @@ def install_index_cache(faiss_module) -> None:
     faiss_module.read_index = cached_read
 
 
+def _free_cuda_cache() -> None:
+    try:
+        import gc
+
+        import torch
+
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:
+        pass
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--applio-dir", required=True)
@@ -104,19 +117,28 @@ def main() -> None:
                 send({"id": req_id, "ok": True})
                 continue
             start = time.perf_counter()
-            vc.convert_audio(
-                audio_input_path=req["input"],
-                audio_output_path=req["output"],
-                model_path=req["model"],
-                index_path=req.get("index") or "",
-                pitch=int(req.get("pitch", 0)),
-                f0_method=req.get("f0_method", "rmvpe"),
-                index_rate=float(req.get("index_rate", 0.5)),
-                volume_envelope=float(req.get("volume_envelope", 1.0)),
-                protect=float(req.get("protect", 0.33)),
-                embedder_model="contentvec",
-                export_format="WAV",
-            )
+            for attempt in (1, 2):
+                try:
+                    vc.convert_audio(
+                        audio_input_path=req["input"],
+                        audio_output_path=req["output"],
+                        model_path=req["model"],
+                        index_path=req.get("index") or "",
+                        pitch=int(req.get("pitch", 0)),
+                        f0_method=req.get("f0_method", "rmvpe"),
+                        index_rate=float(req.get("index_rate", 0.5)),
+                        volume_envelope=float(req.get("volume_envelope", 1.0)),
+                        protect=float(req.get("protect", 0.33)),
+                        embedder_model="contentvec",
+                        export_format="WAV",
+                    )
+                    break
+                except Exception as e:
+                    # Нестача відеопам'яті (8 ГБ карта, поруч LLM): звільняємо кеш PyTorch і пробуємо ще раз
+                    if attempt == 2 or "out of memory" not in str(e).lower():
+                        raise
+                    print(f"RVC: CUDA out of memory — чищу кеш і повторюю: {e}", file=sys.stderr)
+                    _free_cuda_cache()
             if not os.path.isfile(req["output"]) or os.path.getsize(req["output"]) == 0:
                 raise RuntimeError("Applio не створив вихідний файл")
             send({"id": req_id, "ok": True, "seconds": round(time.perf_counter() - start, 3)})

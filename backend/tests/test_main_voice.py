@@ -78,6 +78,13 @@ def _fake_tts(main, monkeypatch):
     monkeypatch.setattr(main, "_tts_sentence", tts)
 
 
+def _sentence(main, text, part, vc, timings):
+    """Обидва кроки конвеєра для одного речення: TTS -> голос постаті."""
+    raw = str(part) + ".tts.wav"
+    assert main._tts_stage(text, raw, vc)
+    return main._voice_stage(raw, str(part), vc, timings)
+
+
 @pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="потрібен ffmpeg")
 def test_rvc_applied_per_sentence(main, tmp_path, monkeypatch):
     fake = FakeRVC()
@@ -86,17 +93,17 @@ def test_rvc_applied_per_sentence(main, tmp_path, monkeypatch):
     vc = VoiceConfig("mykyta", 1.0, rvc_model=tmp_path / "m.pth", rvc_pitch=2)
     t = {}
     part = tmp_path / "part00.wav"
-    assert main._voice_sentence("Речення.", str(part), vc, t)
+    assert _sentence(main, "Речення.", part, vc, t)
     assert fake.calls[0]["pitch"] == 2 and fake.calls[0]["model"].endswith("m.pth")
     assert t["rvc"] == 0.42
-    with wave.open(str(part)) as w:  # приведено до спільного формату для склейки
+    with wave.open(str(part)) as w:  # приведено до спільного формату для склейки і для браузера
         assert w.getframerate() == main.RVC_SAMPLE_RATE and w.getsampwidth() == 2
     assert sorted(p.name for p in tmp_path.iterdir() if p.suffix == ".wav") == ["part00.wav"]  # проміжні прибрано
 
-    # після склейки речень голос уже перетворено — postprocess лише переносить файл
+    # після склейки речень голос уже готовий — postprocess лише переносить файл
     raw, out = tmp_path / "raw.wav", tmp_path / "out.wav"
     shutil.copy(part, raw)
-    assert main._postprocess_voice(str(raw), str(out), vc, t)
+    assert main._postprocess_voice(str(raw), str(out))
     assert out.exists() and not raw.exists() and len(fake.calls) == 1
 
 
@@ -107,29 +114,37 @@ def test_rvc_failure_keeps_plain_tts_sentence(main, tmp_path, monkeypatch):
     vc = VoiceConfig("mykyta", 1.0, rvc_model=tmp_path / "m.pth")
     t = {}
     part = tmp_path / "part00.wav"
-    assert main._voice_sentence("Речення.", str(part), vc, t)
+    assert _sentence(main, "Речення.", part, vc, t)
     assert t["rvc_failed"] == 1 and part.stat().st_size > 0
-
-
-def test_without_rvc_sentence_is_plain_tts(main, tmp_path, monkeypatch):
-    monkeypatch.setattr(main, "rvc", None)
-    _fake_tts(main, monkeypatch)
-    vc = VoiceConfig("mykyta", 1.0, rvc_model=tmp_path / "m.pth")
-    part = tmp_path / "part00.wav"
-    assert main._voice_sentence("Речення.", str(part), vc, {})
-    with wave.open(str(part)) as w:
-        assert w.getframerate() == 22050  # без RVC — сирий TTS, тон знизить postprocess
+    with wave.open(str(part)) as w:  # той самий формат, що й речення після RVC — склеюються без помилок
+        assert w.getframerate() == main.RVC_SAMPLE_RATE
 
 
 @pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="потрібен ffmpeg")
-def test_plain_persona_gets_pitch_shift_without_rvc(main, tmp_path, monkeypatch):
+def test_without_rvc_sentence_gets_pitch_shift(main, tmp_path, monkeypatch):
     fake = FakeRVC()
     monkeypatch.setattr(main, "rvc", fake)
-    raw, out = tmp_path / "raw.wav", tmp_path / "out.wav"
-    _wav(raw)
-    assert main._postprocess_voice(str(raw), str(out), VoiceConfig("mykyta", 0.88))
+    _fake_tts(main, monkeypatch)
+    part = tmp_path / "part00.wav"
+    assert _sentence(main, "Речення.", part, VoiceConfig("mykyta", 0.88), {})
     assert not fake.calls  # Шевченко без RVC-моделі — RVC не чіпаємо
-    assert out.stat().st_size > 0
+    with wave.open(str(part)) as w:
+        assert w.getframerate() == main.RVC_SAMPLE_RATE and w.getnframes() > 0
+
+
+def test_public_persona_lists_clips_for_streaming(main, tmp_path, monkeypatch):
+    import video_processor as vp
+
+    pool = tmp_path / "pool"
+    (pool / "stetsko").mkdir(parents=True)
+    (pool / "stetsko" / "clip_0.mp4").write_bytes(b"x")
+    monkeypatch.setattr(vp, "VIDEO_POOL_DIR", pool)
+    monkeypatch.setattr(main, "STREAM_AUDIO", True)
+    assert main._public_persona({"id": "stetsko"})["clips"] == ["/clips/stetsko/clip_0.mp4"]
+    assert main._public_persona({"id": "stetsko", "video": False})["clips"] == []
+    assert main._public_persona({"id": "nobody"})["clips"] == []
+    monkeypatch.setattr(main, "STREAM_AUDIO", False)
+    assert main._public_persona({"id": "stetsko"})["clips"] == []
 
 
 def test_start_rvc_skipped_without_models(main, capsys):
@@ -145,3 +160,30 @@ def test_start_rvc_without_applio_warns(main, tmp_path, capsys):
     main._start_rvc()
     assert main.rvc is None
     assert "Applio не знайдено" in capsys.readouterr().out
+
+
+def _ws(headers, scheme="ws"):
+    return types.SimpleNamespace(headers=headers, url=types.SimpleNamespace(scheme=scheme))
+
+
+def test_public_base_url_direct(main, monkeypatch):
+    monkeypatch.delenv("PUBLIC_BASE_URL", raising=False)
+    assert main._public_base_url(_ws({"host": "10.0.0.5:8000"})) == "http://10.0.0.5:8000"
+    assert main._public_base_url(_ws({"host": "x"}, scheme="wss")) == "https://x"
+
+
+def test_public_base_url_behind_proxy(main, monkeypatch):
+    monkeypatch.delenv("PUBLIC_BASE_URL", raising=False)
+    ws = _ws({"host": "192.168.1.50", "x-forwarded-proto": "https"})
+    assert main._public_base_url(ws) == "https://192.168.1.50"  # без змішаного http-контенту
+    ws = _ws({"host": "backend:8000", "x-forwarded-proto": "https, http", "x-forwarded-host": "museum.local"})
+    assert main._public_base_url(ws) == "https://museum.local"
+    monkeypatch.setenv("PUBLIC_BASE_URL", "https://kiosk.example/")
+    assert main._public_base_url(ws) == "https://kiosk.example"
+
+
+def test_role_reminder_is_last_in_system_prompt(main):
+    msgs = main._build_messages({"id": "nobody", "system_prompt": "Ти — постать."}, [], "Де ви народилися?")
+    assert msgs[0]["role"] == "system"
+    assert msgs[0]["content"].rstrip().endswith(main.ROLE_REMINDER)
+    assert msgs[-1] == {"role": "user", "content": "Де ви народилися?"}

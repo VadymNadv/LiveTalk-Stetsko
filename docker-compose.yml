@@ -1,0 +1,117 @@
+# Жива історія — усе в Docker: Ollama + бекенд (Whisper, TTS, RVC) + сторінка за одним адресом (HTTP).
+#   copy docker.env.example .env      (налаштування; можна не міняти)
+#   docker compose up -d --build
+# Детально: DOCKER.md
+name: livetalk
+
+x-gpu: &gpu
+  deploy:
+    resources:
+      reservations:
+        devices:
+          - driver: nvidia
+            count: all
+            capabilities: [gpu]
+
+services:
+  ollama:
+    image: ollama/ollama:${OLLAMA_IMAGE_TAG:-latest}
+    <<: *gpu
+    restart: unless-stopped
+    environment:
+      OLLAMA_KEEP_ALIVE: ${OLLAMA_KEEP_ALIVE:-60m}
+      # менше відеопам'яті під контекст — рекомендовано для 12 ГБ
+      OLLAMA_FLASH_ATTENTION: ${OLLAMA_FLASH_ATTENTION:-1}
+      OLLAMA_KV_CACHE_TYPE: ${OLLAMA_KV_CACHE_TYPE:-q8_0}
+    volumes:
+      - ollama:/root/.ollama
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+
+  # Одноразово качає модель (при наступних запусках — миттєво, вона вже в томі)
+  ollama-pull:
+    image: ollama/ollama:${OLLAMA_IMAGE_TAG:-latest}
+    entrypoint: ["ollama", "pull", "${OLLAMA_MODEL:-gemma3:12b}"]
+    environment:
+      OLLAMA_HOST: http://ollama:11434
+    depends_on:
+      ollama:
+        condition: service_healthy
+    restart: "no"
+
+  backend:
+    build:
+      context: ./backend
+      args:
+        TORCH_INDEX: ${TORCH_INDEX:-https://download.pytorch.org/whl/cu128}
+    <<: *gpu
+    restart: unless-stopped
+    depends_on:
+      ollama:
+        condition: service_healthy
+      ollama-pull:
+        condition: service_completed_successfully
+    environment:
+      OLLAMA_HOST: http://ollama:11434
+      OLLAMA_MODEL: ${OLLAMA_MODEL:-gemma3:12b}
+      OLLAMA_KEEP_ALIVE: ${OLLAMA_KEEP_ALIVE:-60m}
+      LLM_NUM_CTX: ${LLM_NUM_CTX:-8192}
+      LLM_MAX_TOKENS: ${LLM_MAX_TOKENS:-300}
+      RAG_TOP_K: ${RAG_TOP_K:-3}
+      WHISPER_MODEL: ${WHISPER_MODEL:-medium}
+      WHISPER_COMPUTE_TYPE: ${WHISPER_COMPUTE_TYPE:-}
+      WHISPER_BEAM_SIZE: ${WHISPER_BEAM_SIZE:-1}
+      STT_DEVICE: ${STT_DEVICE:-}
+      STT_ENGINE: ${STT_ENGINE:-auto}
+      TTS_DEVICE: ${TTS_DEVICE:-}
+      STREAM_AUDIO: ${STREAM_AUDIO:-1}
+      # менше фрагментації відеопам'яті для RVC (передається й у RVC-воркер)
+      PYTORCH_CUDA_ALLOC_CONF: expandable_segments:True
+      TTS_VOICE: ${TTS_VOICE:-mykyta}
+      TTS_PITCH: ${TTS_PITCH:-0.88}
+      RVC_ENABLED: ${RVC_ENABLED:-auto}
+      WARMUP_PERSONA: ${PERSONA_ID:-stetsko}
+      OUTPUT_TTL_SECONDS: ${OUTPUT_TTL_SECONDS:-3600}
+      CORS_ORIGINS: http://${SITE_ADDRESS:-localhost},http://localhost,http://localhost:3000
+    volumes:
+      - model-cache:/cache                         # Whisper, ukrainian-tts, stanza
+      - ${RVC_MODELS_HOST_DIR:-./backend/models/rvc}:/models/rvc:ro
+      # матеріали постатей — редагуються без перезбирання (досить docker compose restart backend)
+      - ./backend/personas:/app/personas:ro
+      - ./backend/knowledge:/app/knowledge:ro
+      - ./backend/assets:/app/assets:ro
+      - ./backend/video_pool:/app/video_pool:ro
+    ports:
+      - "127.0.0.1:8000:8000"                      # лише для діагностики з цього ПК
+
+  frontend:
+    build:
+      context: ./frontend
+      args:
+        NEXT_PUBLIC_PERSONA_ID: ${PERSONA_ID:-stetsko}
+        NEXT_PUBLIC_BACKEND_URL: same-origin       # той самий адрес, що й сторінка (через Caddy)
+    restart: unless-stopped
+    depends_on:
+      - backend
+
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    depends_on:
+      - frontend
+      - backend
+    ports:
+      - "${HTTP_PORT:-80}:80"
+    volumes:
+      - ./docker/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+
+volumes:
+  ollama:
+  model-cache:
+  caddy-data:
+  caddy-config:

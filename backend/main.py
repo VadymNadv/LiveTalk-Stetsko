@@ -4,6 +4,7 @@ import contextlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import threading
 import time
@@ -24,7 +25,7 @@ import rag
 from persona_voice import VoiceConfig, voice_config
 from pipeline import generate_reply
 from stt import SpeechToText
-from video_processor import generate_video_from_photo, generate_video_from_pool, has_pool
+from video_processor import VIDEO_POOL_DIR, generate_video_from_photo, generate_video_from_pool, has_pool, pool_dir
 from voice_rvc import RVCError, RVCWorker, find_applio_python
 
 load_dotenv()
@@ -57,9 +58,14 @@ APPLIO_DIR = Path(os.getenv("APPLIO_DIR") or Path(BASE_DIR.anchor) / "Applio")
 PORT = int(os.getenv("PORT", "8000"))
 # Скільки фрагментів матеріалів музею додавати до кожного питання (0 — лише біографія)
 RAG_TOP_K = int(os.getenv("RAG_TOP_K", "3"))
+# 1 — віддавати голос сторінці по реченнях (перший звук через кілька секунд, кліпи портрета по колу);
+# 0 — старий режим: одне відео зі звуком, коли готова вся відповідь
+STREAM_AUDIO = os.getenv("STREAM_AUDIO", "1").lower() not in ("0", "false", "no", "off")
 MAX_TEXT_QUESTION = 300  # символів у питанні, надісланому текстом
 
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
+# TTS_DEVICE=cpu — ukrainian-tts на процесорі: звільняє ~1.5–2 ГБ відеопам'яті для LLM і RVC (8 ГБ карти)
+TTS_DEVICE = os.getenv("TTS_DEVICE") or DEVICE
 PERSONA_ID_RE = re.compile(r"^[a-z0-9_-]{1,64}$")
 
 stt: SpeechToText | None = None
@@ -163,13 +169,13 @@ def load_models():
         if kb is not None:
             print(f"✅ Матеріали «{p.stem}»: {len(kb.chunks)} фрагментів" + (", біографія" if kb.bio else ""))
 
-    print(f"⏳ Завантажую Ukrainian TTS ({DEVICE})...")
+    print(f"⏳ Завантажую Ukrainian TTS ({TTS_DEVICE})...")
     try:
         from ukrainian_tts.tts import TTS
         # config.yaml моделі посилається на feats_stats.npz відносним шляхом — ESPnet шукає його
         # в поточній папці, тому створюємо модель, тимчасово перейшовши в папку з вагами
         with contextlib.chdir(TTS_MODEL_DIR):
-            tts_model = TTS(cache_folder=str(TTS_MODEL_DIR), device=DEVICE)
+            tts_model = TTS(cache_folder=str(TTS_MODEL_DIR), device=TTS_DEVICE)
         warm = str(OUTPUT_DIR / "_warmup.wav")
         _tts_sentence("Слава Україні.", warm)
         os.remove(warm)
@@ -244,6 +250,9 @@ app.add_middleware(
 
 app.mount("/static", StaticFiles(directory=str(OUTPUT_DIR)), name="static")
 app.mount("/assets", StaticFiles(directory=str(BASE_DIR / "assets")), name="assets")
+# кліпи портрета — сторінка крутить їх без звуку, поки звучить відповідь (режим STREAM_AUDIO)
+VIDEO_POOL_DIR.mkdir(parents=True, exist_ok=True)
+app.mount("/clips", StaticFiles(directory=str(VIDEO_POOL_DIR)), name="clips")
 
 
 def load_persona(persona_id: str) -> dict | None:
@@ -294,61 +303,66 @@ def _to_pcm(src: str, dst: str) -> None:
     subprocess.run(cmd, capture_output=True, check=True)
 
 
-def _voice_sentence(text: str, path: str, vc: VoiceConfig, timings: dict) -> bool:
-    """Одне речення: TTS, а з RVC — одразу й перетворення голосу. Працює паралельно з генерацією LLM,
-    і RVC отримує коротке аудіо замість усієї відповіді (менше пам'яті відеокарти)."""
-    if not (vc.uses_rvc and rvc is not None):
-        return _tts_sentence(text, path, voice=vc.tts_voice)
-    raw = path + ".tts.wav"
-    conv = path + ".rvc.wav"
-    if not _tts_sentence(text, raw, voice=vc.tts_voice):
-        return False
-    try:
-        try:
-            secs = rvc.convert(raw, conv, model=str(vc.rvc_model), index=str(vc.rvc_index or ""),
-                               pitch=vc.rvc_pitch, index_rate=vc.rvc_index_rate, protect=vc.rvc_protect)
-            timings["rvc"] = timings.get("rvc", 0.0) + secs
-            _to_pcm(conv, path)
-        except RVCError as e:
-            print(f"⚠️ RVC: {e} — це речення звичайним TTS")
-            timings["rvc_failed"] = timings.get("rvc_failed", 0) + 1
-            _to_pcm(raw, path)
-        return os.path.getsize(path) > 0
-    except Exception as e:
-        print(f"Обробка голосу: {e}")
-        return False
-    finally:
-        for p in (raw, conv):
-            try:
-                os.remove(p)
-            except OSError:
-                pass
+def _tts_stage(text: str, raw_path: str, vc: VoiceConfig) -> bool:
+    """Крок 1 (процесор або GPU — див. TTS_DEVICE): текст речення -> сирий wav ukrainian-tts."""
+    return _tts_sentence(text, raw_path, voice=vc.tts_voice)
 
 
-def _postprocess_voice(raw_path: str, output_path: str, vc: VoiceConfig, timings: dict | None = None) -> bool:
-    """Голос постаті: RVC (тембр навченої моделі), а якщо його нема або він впав —
-    ffmpeg-пониження тону + бас. asetrate бере реальну частоту файлу (ukrainian-tts віддає 22050 Гц),
-    atempo повертає початковий темп."""
+def _plain_voice(raw_path: str, out_path: str, vc: VoiceConfig) -> None:
+    """Без RVC: пониження тону (TTS_PITCH) і приведення до спільного формату речень."""
+    pitch = vc.tts_pitch
+    with wave.open(raw_path, "rb") as w:
+        sr = w.getframerate()
+    filters = (f"asetrate={round(sr * pitch)},aresample={sr},atempo={1 / pitch:.4f},bass=g=5:f=110"
+               if pitch != 1.0 else "anull")
+    cmd = ["ffmpeg", "-y", "-loglevel", "error", "-i", raw_path, "-af", filters,
+           "-ac", "1", "-ar", str(RVC_SAMPLE_RATE), "-c:a", "pcm_s16le", out_path]
+    subprocess.run(cmd, capture_output=True, check=True)
+
+
+def _voice_stage(raw_path: str, out_path: str, vc: VoiceConfig, timings: dict) -> bool:
+    """Крок 2 (відеокарта): голос постаті через RVC; якщо RVC нема або він впав — звичайний голос.
+    Поки RVC перетворює речення N, крок 1 уже озвучує речення N+1."""
     try:
         if vc.uses_rvc and rvc is not None:
-            # голос уже перетворено по реченнях у _voice_sentence
-            os.replace(raw_path, output_path)
-            return os.path.getsize(output_path) > 0
-        with wave.open(raw_path, "rb") as w:
-            sr = w.getframerate()
-        pitch = vc.tts_pitch
-        filters = f"asetrate={round(sr * pitch)},aresample={sr},atempo={1 / pitch:.4f},bass=g=5:f=110" if pitch != 1.0 else "anull"
-        cmd = ["ffmpeg", "-y", "-loglevel", "error", "-i", raw_path, "-af", filters, output_path]
-        subprocess.run(cmd, capture_output=True, check=True)
-        return os.path.getsize(output_path) > 0
+            conv = out_path + ".rvc.wav"
+            try:
+                secs = rvc.convert(raw_path, conv, model=str(vc.rvc_model), index=str(vc.rvc_index or ""),
+                                   pitch=vc.rvc_pitch, index_rate=vc.rvc_index_rate, protect=vc.rvc_protect)
+                timings["rvc"] = timings.get("rvc", 0.0) + secs
+                _to_pcm(conv, out_path)
+                return os.path.getsize(out_path) > 0
+            except RVCError as e:
+                print(f"⚠️ RVC: {e} — це речення звичайним TTS")
+                timings["rvc_failed"] = timings.get("rvc_failed", 0) + 1
+            finally:
+                with contextlib.suppress(OSError):
+                    os.remove(conv)
+        _plain_voice(raw_path, out_path, vc)
+        return os.path.getsize(out_path) > 0
     except Exception as e:
         print(f"Обробка голосу: {e}")
         return False
     finally:
-        try:
+        with contextlib.suppress(OSError):
             os.remove(raw_path)
-        except OSError:
-            pass
+
+
+def _postprocess_voice(raw_path: str, output_path: str) -> bool:
+    """Речення вже пройшли голос постаті (RVC або пониження тону) у _voice_stage — лише перейменовуємо."""
+    try:
+        os.replace(raw_path, output_path)
+        return os.path.getsize(output_path) > 0
+    except OSError as e:
+        print(f"Обробка голосу: {e}")
+        return False
+
+
+ROLE_REMINDER = (
+    "Нагадування: говори про себе лише від першої особи («я», «мене», «мій»), ніколи не називай себе "
+    "на ім'я в третій особі. Не посилайся на «матеріали», «фрагменти», «нарис», «документи» чи «джерела» — "
+    "розповідай так, ніби пам'ятаєш це сам. Відповідь — 2–3 речення."
+)
 
 
 def _build_messages(persona: dict, history: list, user_message: str) -> list[dict]:
@@ -359,6 +373,8 @@ def _build_messages(persona: dict, history: list, user_message: str) -> list[dic
     context = rag.build_context(persona["id"], f"{prev_user} {user_message}", k=RAG_TOP_K)
     if context:
         system += "\n\n" + context
+    # Нагадування в самому кінці: малі моделі (gemma3:4b) краще слухаються того, що стоїть ближче до запитання
+    system += "\n\n" + ROLE_REMINDER
     return [{"role": "system", "content": system}, *history, {"role": "user", "content": user_message}]
 
 
@@ -384,8 +400,12 @@ def _public_base_url(websocket: WebSocket) -> str:
     env = os.getenv("PUBLIC_BASE_URL")
     if env:
         return env.rstrip("/")
-    scheme = "https" if websocket.url.scheme == "wss" else "http"
-    host = websocket.headers.get("host") or f"localhost:{PORT}"
+    # За зворотним проксі (Caddy в Docker) браузер ходить по https, а до бекенду — по http:
+    # беремо схему й хост, які бачив браузер, інакше посилання на відео будуть http:// (змішаний контент)
+    fwd_proto = (websocket.headers.get("x-forwarded-proto") or "").split(",")[0].strip()
+    fwd_host = (websocket.headers.get("x-forwarded-host") or "").split(",")[0].strip()
+    scheme = fwd_proto or ("https" if websocket.url.scheme == "wss" else "http")
+    host = fwd_host or websocket.headers.get("host") or f"localhost:{PORT}"
     return f"{scheme}://{host}"
 
 
@@ -403,6 +423,10 @@ def _public_persona(data: dict) -> dict:
     out = {k: data.get(k) for k in PUBLIC_PERSONA_FIELDS}
     photo = data.get("photo")
     out["photo_url"] = f"/assets/{photo}" if photo and (BASE_DIR / "assets" / photo).is_file() else None
+    # кліпи портрета для режиму STREAM_AUDIO (сторінка крутить їх без звуку, поки звучить відповідь)
+    pid = data.get("id") or ""
+    clips_on = STREAM_AUDIO and data.get("video", True) and PERSONA_ID_RE.match(pid) and has_pool(pid)
+    out["clips"] = [f"/clips/{pid}/{p.name}" for p in sorted(pool_dir(pid).glob("*.mp4"))] if clips_on else []
     return out
 
 
@@ -502,14 +526,27 @@ async def websocket_dialog(websocket: WebSocket, persona_id: str):
                     asyncio.run_coroutine_threadsafe(websocket.send_json(msg), loop)
 
             rvc_timings: dict = {}
+            first_chunk: dict = {}
+
+            def _on_part(i: int, part: str, loop=loop, turn_id=turn_id, t_turn=t_turn, first_chunk=first_chunk):
+                # викликається з воркера, щойно речення i повністю готове (TTS + RVC).
+                # Копія під постійним іменем: конвеєр свої частини видаляє, а сторінка ще має її завантажити.
+                name = f"{turn_id}_s{i:02d}.wav"
+                shutil.copyfile(part, OUTPUT_DIR / name)
+                first_chunk.setdefault("t", time.perf_counter() - t_turn)
+                msg = {"type": "audio_chunk", "index": i, "url": f"{base_url}/static/{name}"}
+                asyncio.run_coroutine_threadsafe(websocket.send_json(msg), loop)
+
             try:
                 reply = await asyncio.to_thread(
                     generate_reply,
                     _build_messages(persona, conversation_history, user_text),
                     _llm_stream,
-                    partial(_voice_sentence, vc=vc, timings=rvc_timings),
+                    partial(_tts_stage, vc=vc),
                     tts_path + ".raw.wav",
                     on_text=_on_text,
+                    post=partial(_voice_stage, vc=vc, timings=rvc_timings),
+                    on_part=_on_part if STREAM_AUDIO else None,
                 )
                 reply.timings.update(rvc_timings)
             except Exception as e:
@@ -526,9 +563,29 @@ async def websocket_dialog(websocket: WebSocket, persona_id: str):
             conversation_history.append({"role": "assistant", "content": response_text})
             conversation_history = conversation_history[-20:]
 
-            if not reply.audio_ok or not await asyncio.to_thread(
-                _postprocess_voice, tts_path + ".raw.wav", tts_path, vc, reply.timings
-            ):
+            t = reply.timings
+            timing_head = (
+                f"⏱️ [{turn_id}] STT {t_stt:.1f}с | LLM перший токен {t.get('llm_first_token', 0):.1f}с, "
+                f"весь {t.get('llm_total', 0):.1f}с | перше речення озвучено {t.get('first_sentence_audio', 0):.1f}с | "
+                f"TTS готовий {t.get('total', 0):.1f}с"
+                + (f" | RVC {t['rvc']:.1f}с" if "rvc" in t else "")
+                + (f" | RVC не впорався: {t['rvc_failed']}" if t.get("rvc_failed") else "")
+            )
+            retries = f" | повторів через мову: {t['language_retries']}" if t.get("language_retries") else ""
+
+            if STREAM_AUDIO:
+                # голос уже йде на сторінку по реченнях — лише повідомляємо, що більше не буде
+                with contextlib.suppress(OSError):
+                    os.remove(tts_path + ".raw.wav")
+                if not reply.streamed:
+                    await websocket.send_json({"type": "error", "message": "Не вдалося згенерувати аудіо супровід."})
+                    continue
+                await websocket.send_json({"type": "audio_end", "count": reply.streamed, "text": response_text})
+                print(timing_head + f" | перший звук {first_chunk.get('t', 0):.1f}с від кінця запитання"
+                      + f" | разом {time.perf_counter() - t_turn:.1f}с" + retries)
+                continue
+
+            if not reply.audio_ok or not await asyncio.to_thread(_postprocess_voice, tts_path + ".raw.wav", tts_path):
                 await websocket.send_json({"type": "error", "message": "Не вдалося згенерувати аудіо супровід."})
                 continue
 
@@ -539,16 +596,8 @@ async def websocket_dialog(websocket: WebSocket, persona_id: str):
             if vc.video:  # "video": false у персоні — лише аудіо
                 await websocket.send_json({"type": "status", "message": "🎬 Формую відео..."})
                 video_ok = await generate_fast_video(persona, tts_path, video_path)
-            t = reply.timings
-            print(
-                f"⏱️ [{turn_id}] STT {t_stt:.1f}с | LLM перший токен {t.get('llm_first_token', 0):.1f}с, "
-                f"весь {t.get('llm_total', 0):.1f}с | перше речення озвучено {t.get('first_sentence_audio', 0):.1f}с | "
-                f"TTS готовий {t.get('total', 0):.1f}с"
-                + (f" | RVC {t['rvc']:.1f}с" if "rvc" in t else "")
-                + f" | відео {time.perf_counter() - t_video:.1f}с | "
-                f"разом {time.perf_counter() - t_turn:.1f}с"
-                + (f" | повторів через мову: {t['language_retries']}" if t.get("language_retries") else "")
-            )
+            print(timing_head + f" | відео {time.perf_counter() - t_video:.1f}с | "
+                  f"разом {time.perf_counter() - t_turn:.1f}с" + retries)
 
             if video_ok:
                 video_url = f"{base_url}/static/{video_filename}"

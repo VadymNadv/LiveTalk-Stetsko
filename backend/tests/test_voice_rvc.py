@@ -29,6 +29,9 @@ class VoiceConverter:
         print("Converting", audio_input_path)
         if "boom" in audio_input_path:
             raise ValueError("fake failure")
+        if "oom" in audio_input_path and not getattr(self, "_oomed", False):
+            self._oomed = True
+            raise RuntimeError("CUDA out of memory. Tried to allocate 104.00 MiB")
         if pitch == 99:
             return  # "успіх" без файлу
         shutil.copy(audio_input_path, audio_output_path)
@@ -162,3 +165,15 @@ def test_index_cache_reads_once(tmp_path):
     os.utime(f, (1, 1))  # файл змінився -> перечитуємо
     faiss.read_index(str(f))
     assert len(reads) == 2
+
+
+def test_out_of_memory_is_retried_once(applio, tmp_path):
+    src = tmp_path / "oom.wav"
+    make_wav(src)
+    w = RVCWorker(applio, start_timeout=30, request_timeout=30)
+    try:
+        out = tmp_path / "out.wav"
+        w.convert(str(src), str(out), model="m.pth")  # перша спроба OOM, друга — успіх
+        assert out.read_bytes() == src.read_bytes()
+    finally:
+        w.stop()

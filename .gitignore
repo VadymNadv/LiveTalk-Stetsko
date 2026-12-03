@@ -77,3 +77,6 @@ Claude outputs/
 
 training/rvc/logs/
 server_package/
+
+# Docker
+caddy-root.crt

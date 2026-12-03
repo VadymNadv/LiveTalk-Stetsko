@@ -64,9 +64,14 @@ body {
 .print {
   position: relative;
   align-self: center;
-  width: min(100%, 46vh);
+  width: min(100%, 38vh);
   flex: 0 1 auto;
   min-height: 0;
+  /* Якщо екран низький і колонка стискає рамку, фото/відео обрізаються всередині неї,
+     а не вилазять на ім'я під нею */
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
   padding: 14px 14px 40px;          /* біле поле відбитка, ширше знизу — як на старих фото */
   background: var(--print);
   box-shadow: 0 1px 0 rgba(255, 255, 255, .06) inset, 0 18px 40px rgba(0, 0, 0, .45);
@@ -75,6 +80,8 @@ body {
 
 .print-image {
   position: relative;
+  flex: 1 1 auto;
+  min-height: 0;
   aspect-ratio: 497 / 617;
   overflow: hidden;
   background: #1a1b17;
@@ -85,6 +92,7 @@ body {
   position: absolute; inset: 0;
   width: 100%; height: 100%;
   object-fit: cover;
+  object-position: 50% 25%;         /* при обрізанні лишаємо обличчя в кадрі */
   transform: scale(1.03);           /* ховає світлий край оригінального скану */
   filter: grayscale(1) contrast(1.04);
 }

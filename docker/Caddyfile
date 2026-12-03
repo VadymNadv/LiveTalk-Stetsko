@@ -1,0 +1,14 @@
+# Один адрес для всього: сторінка, API, WebSocket і файли бекенду. Поки що — чистий HTTP.
+# Мікрофон по HTTP браузер дає лише на localhost; на кіосках Chrome запускається з прапорцем (див. DOCKER.md).
+# Щоб увімкнути HTTPS: замінити ":80" на "{$SITE_ADDRESS}", прибрати auto_https off,
+# додати "tls internal" і відкрити порт 443 у docker-compose.yml.
+{
+	auto_https off
+}
+
+:80 {
+	@backend path /api/* /ws/* /static/* /assets/* /clips/*
+	reverse_proxy @backend backend:8000
+
+	reverse_proxy frontend:3000
+}

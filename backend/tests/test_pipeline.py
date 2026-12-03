@@ -1,3 +1,4 @@
+import os
 import wave
 
 from pipeline import concat_wavs, generate_reply
@@ -93,3 +94,67 @@ def test_concat_rejects_mismatched_rates(tmp_path):
         pass
     else:
         raise AssertionError("очікувалась помилка")
+
+
+def test_two_stage_pipeline_overlaps_and_streams_in_order(tmp_path):
+    """Поки post (RVC) обробляє речення N, synth (TTS) уже озвучує N+1; on_part — по порядку."""
+    import threading
+    import time
+
+    llm, _ = fake_llm("Перше речення тут готове. Друге речення теж є. Третє речення наостанок.")
+    events, parts = [], []
+    lock = threading.Lock()
+
+    def synth(text, path):
+        with lock:
+            events.append(("synth+", path))
+        time.sleep(0.15)
+        write_wav(path)
+        with lock:
+            events.append(("synth-", path))
+        return True
+
+    def post(raw, out):
+        with lock:
+            events.append(("post+", out))
+        time.sleep(0.15)
+        write_wav(out)
+        return True
+
+    reply = generate_reply([], llm, synth, str(tmp_path / "o.wav"), post=post,
+                           on_part=lambda i, p: parts.append((i, os.path.exists(p))))
+
+    assert reply.audio_ok and reply.streamed == 3
+    assert parts == [(0, True), (1, True), (2, True)]  # по порядку, файл існує на момент виклику
+    # synth другого речення почався раніше, ніж post першого закінчився -> кроки йдуть паралельно
+    i_post0 = next(k for k, e in enumerate(events) if e[0] == "post+")
+    i_synth1 = [k for k, e in enumerate(events) if e[0] == "synth+"][1]
+    assert i_synth1 < i_post0 + 2
+    assert frames(str(tmp_path / "o.wav")) > 3 * (RATE // 10)
+    assert not list(tmp_path.glob("*.part*"))
+
+
+def test_failed_sentence_is_skipped_not_streamed(tmp_path):
+    llm, _ = fake_llm("Перше речення тут готове. Друге речення теж є. Третє речення наостанок.")
+    parts = []
+
+    def post(raw, out):
+        if "part01" in out:
+            return False  # RVC і запасний варіант не впоралися з другим реченням
+        write_wav(out)
+        return True
+
+    reply = generate_reply([], llm, fake_synth([]), str(tmp_path / "o.wav"), post=post,
+                           on_part=lambda i, p: parts.append(i))
+    assert parts == [0, 2]
+    assert reply.streamed == 2 and reply.audio_ok
+
+
+def test_wrong_language_retry_does_not_stream_first_attempt(tmp_path):
+    llm, calls = fake_llm("Привет, как ты сегодня? Что хочешь знать?", "Привіт, як ти сьогодні? Що хочеш знати?")
+    parts = []
+    reply = generate_reply([{"role": "user", "content": "x"}], llm, fake_synth([]), str(tmp_path / "o.wav"),
+                           on_part=lambda i, p: parts.append(i))
+    assert len(calls) == 2
+    assert reply.text.startswith("Привіт")
+    assert parts == [0, 1] and reply.streamed == 2  # віддано лише українську спробу

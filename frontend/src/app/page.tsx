@@ -1,10 +1,17 @@
 'use client';
 import { useState, useRef, useEffect, useCallback } from 'react';
+import { StreamPlayer } from './streamPlayer';
 
 type Status = 'idle' | 'listening' | 'processing' | 'speaking';
 type Message = { id: number; role: 'user' | 'persona'; text: string };
 
-const BACKEND_URL = process.env.NEXT_PUBLIC_BACKEND_URL || 'http://localhost:8000';
+// NEXT_PUBLIC_BACKEND_URL: не задано — http://localhost:8000 (розробка);
+// "same-origin" або порожньо — той самий адрес, що й сторінка (Docker: усе за одним Caddy з HTTPS).
+const ENV_BACKEND_URL = process.env.NEXT_PUBLIC_BACKEND_URL;
+const BACKEND_URL =
+  ENV_BACKEND_URL === undefined ? 'http://localhost:8000'
+  : ENV_BACKEND_URL && ENV_BACKEND_URL !== 'same-origin' ? ENV_BACKEND_URL
+  : typeof window !== 'undefined' ? window.location.origin : '';
 const WS_URL = `${BACKEND_URL.replace(/^http/, 'ws')}/ws`;
 const API_URL = `${BACKEND_URL}/api`;
 // Яка постать на сторінці: frontend/.env.local → NEXT_PUBLIC_PERSONA_ID=shevchenko
@@ -23,6 +30,7 @@ type Persona = {
   quote_author: string | null;
   suggestions: string[] | null;
   photo_url: string | null;
+  clips?: string[]; // німі кліпи портрета для потокового голосу (STREAM_AUDIO)
 };
 
 function base64ToBlob(base64: string, mime: string): Blob {
@@ -83,6 +91,7 @@ export default function ZhyvaIstoriya() {
   const [messages, setMessages] = useState<Message[]>([]);
   const [photoUrl, setPhotoUrl] = useState<string | null>(null);
   const [videoUrl, setVideoUrl] = useState<string | null>(null);
+  const [clipUrl, setClipUrl] = useState<string | null>(null); // німий кліп, поки звучить потоковий голос
   const [isConnected, setIsConnected] = useState(false);
   const [persona, setPersona] = useState<Persona | null>(null);
   const [personaName, setPersonaName] = useState('');
@@ -95,6 +104,8 @@ export default function ZhyvaIstoriya() {
   const nextId = useRef(0);
   const statusRef = useRef<Status>('idle');
   const stopRequested = useRef(false); // кнопку відпустили раніше, ніж мікрофон увімкнувся
+  const clipsRef = useRef<string[]>([]);
+  const playerRef = useRef<StreamPlayer | null>(null);
   statusRef.current = status;
 
   const addMessage = (role: Message['role'], text: string) =>
@@ -109,6 +120,7 @@ export default function ZhyvaIstoriya() {
         document.title = `Жива історія — ${p.name}`;
         setPersonaName(prev => prev || p.name);
         if (p.photo_url) setPhotoUrl(`${BACKEND_URL}${p.photo_url}`);
+        clipsRef.current = (p.clips || []).map(c => `${BACKEND_URL}${c}`);
       })
       .catch(() => setStatusMsg(`Постать «${PERSONA_ID}» не знайдена на сервері. Перевірте NEXT_PUBLIC_PERSONA_ID.`));
   }, []);
@@ -121,7 +133,30 @@ export default function ZhyvaIstoriya() {
     setStatus('idle');
     setStatusMsg('');
     setVideoUrl(null);
+    setClipUrl(null);
   };
+
+  // випадковий кліп, по змозі не той самий, що щойно грав
+  const pickClip = (current: string | null = null): string | null => {
+    const clips = clipsRef.current;
+    if (!clips.length) return null;
+    const pool = clips.length > 1 ? clips.filter(c => c !== current) : clips;
+    return pool[Math.floor(Math.random() * pool.length)];
+  };
+
+  // Потоковий голос: речення приходять по одному, грати починаємо з двох готових
+  if (!playerRef.current) {
+    playerRef.current = new StreamPlayer({
+      onStart: () => {
+        setStatus('speaking');
+        setStatusMsg('');
+        setClipUrl(pickClip());
+      },
+      onDone: finishSpeaking,
+      onBlocked: () => setStatusMsg('Торкніться портрета, щоб увімкнути звук'),
+    });
+  }
+  useEffect(() => () => playerRef.current?.stop(), []);
 
   const connect = useCallback(() => {
     if (wsRef.current?.readyState === WebSocket.OPEN) return;
@@ -173,11 +208,19 @@ export default function ZhyvaIstoriya() {
             audio.onended = finishSpeaking;
           }
           break;
+        case 'audio_chunk':
+          if (data.url) playerRef.current?.add(data.url);
+          break;
+        case 'audio_end':
+          playerRef.current?.end();
+          break;
         case 'response_text_only':
           setStatus('idle');
           setStatusMsg('Голос зараз недоступний — відповідь лише текстом.');
           break;
         case 'error':
+          playerRef.current?.stop();
+          setClipUrl(null);
           setStatus('idle');
           setStatusMsg(cleanStatus(data.message));
           break;
@@ -185,6 +228,8 @@ export default function ZhyvaIstoriya() {
     };
 
     ws.onclose = () => {
+      playerRef.current?.stop();
+      setClipUrl(null);
       setIsConnected(false);
       setStatus('idle');
       setStatusMsg("Немає зв'язку з сервером. Оновіть сторінку (F5).");
@@ -218,6 +263,7 @@ export default function ZhyvaIstoriya() {
         const reader = new FileReader();
         reader.onload = () => {
           const base64 = (reader.result as string).split(',')[1];
+          playerRef.current?.reset(); // нова відповідь — нова черга речень
           wsRef.current?.send(JSON.stringify({ type: 'audio', audio: base64 }));
           setStatus('processing');
         };
@@ -238,6 +284,7 @@ export default function ZhyvaIstoriya() {
 
   const askText = (text: string) => {
     if (statusRef.current !== 'idle' || !isConnected) return;
+    playerRef.current?.reset();
     wsRef.current?.send(JSON.stringify({ type: 'text', text }));
     setStatus('processing');
     setStatusMsg('');
@@ -288,10 +335,25 @@ export default function ZhyvaIstoriya() {
         <p className="project">Жива історія</p>
 
         <figure className={`print ${isRecording ? 'is-recording' : ''} ${isSpeaking ? 'is-speaking' : ''}`}>
-          <div className="print-image" onClick={() => videoRef.current?.play()}>
+          <div className="print-image" onClick={() => { videoRef.current?.play(); playerRef.current?.resume(); }}>
             {photoUrl && <img src={photoUrl} alt={personaName} className="print-media" />}
             {videoUrl && <video ref={videoRef} className="print-media print-video" playsInline autoPlay />}
-            {!photoUrl && !videoUrl && <div className="print-empty" />}
+            {clipUrl && !videoUrl && (
+              <video
+                key={clipUrl}
+                src={clipUrl}
+                className="print-media print-video"
+                muted
+                playsInline
+                autoPlay
+                onEnded={(e) => {
+                  const next = pickClip(clipUrl);
+                  if (next && next !== clipUrl) setClipUrl(next);
+                  else { e.currentTarget.currentTime = 0; e.currentTarget.play().catch(() => {}); }
+                }}
+              />
+            )}
+            {!photoUrl && !videoUrl && !clipUrl && <div className="print-empty" />}
           </div>
           {isRecording && <span className="stamp">Запис</span>}
         </figure>
