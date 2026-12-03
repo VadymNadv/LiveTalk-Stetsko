@@ -57,6 +57,7 @@ APPLIO_DIR = Path(os.getenv("APPLIO_DIR") or Path(BASE_DIR.anchor) / "Applio")
 PORT = int(os.getenv("PORT", "8000"))
 # Скільки фрагментів матеріалів музею додавати до кожного питання (0 — лише біографія)
 RAG_TOP_K = int(os.getenv("RAG_TOP_K", "3"))
+MAX_TEXT_QUESTION = 300  # символів у питанні, надісланому текстом
 
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 PERSONA_ID_RE = re.compile(r"^[a-z0-9_-]{1,64}$")
@@ -255,8 +256,8 @@ def load_persona(persona_id: str) -> dict | None:
         return json.load(f)
 
 
-async def transcribe_audio(audio_path: str) -> str:
-    return await asyncio.to_thread(stt.transcribe, audio_path)
+async def transcribe_audio(audio_path: str, prompt: str | None = None) -> str:
+    return await asyncio.to_thread(stt.transcribe, audio_path, prompt)
 
 
 def _llm_stream(messages: list[dict]):
@@ -393,7 +394,8 @@ async def root():
     return {"status": "ok", "message": "LiveTalk API is running"}
 
 
-PUBLIC_PERSONA_FIELDS = ("id", "name", "short_name", "short_name_genitive", "years", "role", "greeting", "quote", "quote_author")
+PUBLIC_PERSONA_FIELDS = ("id", "name", "short_name", "short_name_genitive", "years", "role", "greeting", "quote",
+                         "quote_author", "suggestions")
 
 
 def _public_persona(data: dict) -> dict:
@@ -452,32 +454,38 @@ async def websocket_dialog(websocket: WebSocket, persona_id: str):
     try:
         while True:
             data = await websocket.receive_json()
-            if data.get("type") != "audio":
+            kind = data.get("type")
+            if kind not in ("audio", "text"):
                 continue
 
             turn_id = f"{session_id}_{int(time.time() * 1000)}"
             t_turn = time.perf_counter()
-            audio_path = str(INPUT_DIR / f"{turn_id}_input.webm")
-            try:
-                await websocket.send_json({"type": "status", "message": "🎙️ Розпізнаю мову..."})
-                with open(audio_path, "wb") as f:
-                    f.write(base64.b64decode(data["audio"]))
+            if kind == "text":
+                # готове питання (підказка на екрані) — без розпізнавання мови
+                user_text = str(data.get("text") or "").strip()[:MAX_TEXT_QUESTION]
+            else:
+                audio_path = str(INPUT_DIR / f"{turn_id}_input.webm")
+                try:
+                    await websocket.send_json({"type": "status", "message": "🎙️ Розпізнаю мову..."})
+                    with open(audio_path, "wb") as f:
+                        f.write(base64.b64decode(data["audio"]))
 
-                try:
-                    user_text = await transcribe_audio(audio_path)
-                except Exception as e:
-                    print(f"STT помилка: {e}")
-                    await websocket.send_json({"type": "error", "message": "Не вдалося розпізнати мову."})
-                    continue
-            finally:
-                # запис користувача більше не потрібен — видаляємо завжди
-                try:
-                    os.unlink(audio_path)
-                except OSError:
-                    pass
+                    try:
+                        user_text = await transcribe_audio(audio_path, persona.get("stt_prompt"))
+                    except Exception as e:
+                        print(f"STT помилка: {e}")
+                        await websocket.send_json({"type": "error", "message": "Не вдалося розпізнати мову."})
+                        continue
+                finally:
+                    # запис користувача більше не потрібен — видаляємо завжди
+                    try:
+                        os.unlink(audio_path)
+                    except OSError:
+                        pass
 
             if not user_text:
-                await websocket.send_json({"type": "status", "message": "Не розчув. Спробуй ще раз."})
+                # error, а не status: фронтенд повертає кнопку мікрофона в робочий стан
+                await websocket.send_json({"type": "error", "message": "Не розчув. Спробуйте ще раз, ближче до мікрофона."})
                 continue
 
             t_stt = time.perf_counter() - t_turn

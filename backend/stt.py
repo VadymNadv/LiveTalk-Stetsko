@@ -25,7 +25,8 @@ class SpeechToText:
             try:
                 from faster_whisper import WhisperModel
 
-                compute_type = "float16" if self.device == "cuda" else "int8"
+                # int8_float16 на GPU — удвічі менше відеопам'яті майже без втрати якості
+                compute_type = os.getenv("WHISPER_COMPUTE_TYPE") or ("float16" if self.device == "cuda" else "int8")
                 self._model = WhisperModel(self.model_size, device=self.device, compute_type=compute_type)
                 self.engine = "faster-whisper"
                 return
@@ -39,8 +40,9 @@ class SpeechToText:
         self._model = whisper.load_model(self.model_size, device=self.device)
         self.engine = "openai-whisper"
 
-    def transcribe(self, audio) -> str:
-        """audio — шлях до файлу або float32 numpy-масив 16 кГц."""
+    def transcribe(self, audio, prompt: str | None = None) -> str:
+        """audio — шлях до файлу або float32 numpy-масив 16 кГц.
+        prompt — підказка зі словами, які мають прозвучати (імена, назви): Whisper пише їх правильно."""
         with self._lock:
             if self.engine == "faster-whisper":
                 segments, _ = self._model.transcribe(
@@ -49,6 +51,7 @@ class SpeechToText:
                     beam_size=self.beam_size,
                     vad_filter=True,  # відрізає тишу на початку/в кінці — менше роботи
                     condition_on_previous_text=False,
+                    initial_prompt=prompt or None,
                 )
                 return "".join(s.text for s in segments).strip()
 
@@ -59,6 +62,7 @@ class SpeechToText:
                 fp16=(self.device == "cuda"),
                 beam_size=self.beam_size if self.beam_size > 1 else None,
                 condition_on_previous_text=False,
+                initial_prompt=prompt or None,
             )
             return result["text"].strip()
 
