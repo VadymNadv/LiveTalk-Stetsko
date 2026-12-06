@@ -68,6 +68,8 @@ services:
       STT_ENGINE: ${STT_ENGINE:-auto}
       TTS_DEVICE: ${TTS_DEVICE:-}
       STREAM_AUDIO: ${STREAM_AUDIO:-1}
+      LEAD_SILENCE_MS: ${LEAD_SILENCE_MS:-400}
+      WHISPER_CPU_THREADS: ${WHISPER_CPU_THREADS:-0}
       # менше фрагментації відеопам'яті для RVC (передається й у RVC-воркер)
       PYTORCH_CUDA_ALLOC_CONF: expandable_segments:True
       TTS_VOICE: ${TTS_VOICE:-mykyta}

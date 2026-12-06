@@ -61,6 +61,8 @@ RAG_TOP_K = int(os.getenv("RAG_TOP_K", "3"))
 # 1 — віддавати голос сторінці по реченнях (перший звук через кілька секунд, кліпи портрета по колу);
 # 0 — старий режим: одне відео зі звуком, коли готова вся відповідь
 STREAM_AUDIO = os.getenv("STREAM_AUDIO", "1").lower() not in ("0", "false", "no", "off")
+# Тиша перед відповіддю: колонки по HDMI/USB «прокидаються» і з'їдають початок звуку — перше слово
+LEAD_SILENCE_MS = max(0, int(os.getenv("LEAD_SILENCE_MS", "400")))
 MAX_TEXT_QUESTION = 300  # символів у питанні, надісланому текстом
 
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
@@ -348,10 +350,27 @@ def _voice_stage(raw_path: str, out_path: str, vc: VoiceConfig, timings: dict) -
             os.remove(raw_path)
 
 
+def _pad_lead_silence(path: str, ms: int = LEAD_SILENCE_MS) -> None:
+    """Дописує тишу на початок wav (16-біт PCM), щоб звуковий пристрій встиг увімкнутися."""
+    if ms <= 0:
+        return
+    try:
+        with wave.open(path, "rb") as r:
+            params = r.getparams()
+            frames = r.readframes(r.getnframes())
+        silence = b"\x00" * (int(params.framerate * ms / 1000) * params.sampwidth * params.nchannels)
+        with wave.open(path, "wb") as w:
+            w.setparams(params)
+            w.writeframes(silence + frames)
+    except (wave.Error, OSError, EOFError) as e:
+        print(f"⚠️ Тиша на початку не додалась: {e}")
+
+
 def _postprocess_voice(raw_path: str, output_path: str) -> bool:
     """Речення вже пройшли голос постаті (RVC або пониження тону) у _voice_stage — лише перейменовуємо."""
     try:
         os.replace(raw_path, output_path)
+        _pad_lead_silence(output_path)
         return os.path.getsize(output_path) > 0
     except OSError as e:
         print(f"Обробка голосу: {e}")
@@ -533,6 +552,8 @@ async def websocket_dialog(websocket: WebSocket, persona_id: str):
                 # Копія під постійним іменем: конвеєр свої частини видаляє, а сторінка ще має її завантажити.
                 name = f"{turn_id}_s{i:02d}.wav"
                 shutil.copyfile(part, OUTPUT_DIR / name)
+                if "t" not in first_chunk:
+                    _pad_lead_silence(str(OUTPUT_DIR / name))  # лише перше речення: далі звук уже грає
                 first_chunk.setdefault("t", time.perf_counter() - t_turn)
                 msg = {"type": "audio_chunk", "index": i, "url": f"{base_url}/static/{name}"}
                 asyncio.run_coroutine_threadsafe(websocket.send_json(msg), loop)

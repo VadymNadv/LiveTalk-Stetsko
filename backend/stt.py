@@ -27,7 +27,11 @@ class SpeechToText:
 
                 # int8_float16 на GPU — удвічі менше відеопам'яті майже без втрати якості
                 compute_type = os.getenv("WHISPER_COMPUTE_TYPE") or ("float16" if self.device == "cuda" else "int8")
-                self._model = WhisperModel(self.model_size, device=self.device, compute_type=compute_type)
+                # на процесорі faster-whisper бере лише 4 потоки; WHISPER_CPU_THREADS=8 — швидше на 8+ ядрах
+                threads = int(os.getenv("WHISPER_CPU_THREADS", "0"))
+                self._model = WhisperModel(
+                    self.model_size, device=self.device, compute_type=compute_type, cpu_threads=threads
+                )
                 self.engine = "faster-whisper"
                 return
             except Exception as e:  # не встановлено або нема CUDA-бібліотек для ctranslate2

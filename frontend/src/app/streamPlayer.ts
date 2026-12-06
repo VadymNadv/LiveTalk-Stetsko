@@ -11,6 +11,7 @@ export const START_AFTER = 2;
 
 type Callbacks = {
   onStart: () => void;   // пішов перший звук
+  onSentence?: () => void; // почалося чергове речення (для запобіжника від зависань)
   onDone: () => void;    // усе програно (або нічого не прийшло)
   onBlocked: () => void; // браузер не дав грати без дотику
 };
@@ -98,6 +99,7 @@ export class StreamPlayer {
     const gen = this.gen;
     this.current = a;
     const go = () => { if (gen === this.gen && this.current === a) this.next(); };
+    this.cb.onSentence?.();
     a.onended = go;
     a.onerror = go; // зіпсоване речення пропускаємо, а не зависаємо
     a.play().catch(err => {

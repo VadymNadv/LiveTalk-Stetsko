@@ -187,3 +187,23 @@ def test_role_reminder_is_last_in_system_prompt(main):
     assert msgs[0]["role"] == "system"
     assert msgs[0]["content"].rstrip().endswith(main.ROLE_REMINDER)
     assert msgs[-1] == {"role": "user", "content": "Де ви народилися?"}
+
+
+def test_lead_silence_padded_at_start(main, tmp_path):
+    p = tmp_path / "a.wav"
+    _wav(p, rate=44100)
+    with wave.open(str(p)) as w:
+        before, audio = w.getnframes(), w.readframes(w.getnframes())
+    main._pad_lead_silence(str(p), 400)
+    with wave.open(str(p)) as w:
+        pad = int(44100 * 0.4)
+        assert w.getnframes() == before + pad and w.getframerate() == 44100
+        data = w.readframes(w.getnframes())
+    assert data[: pad * 2] == b"\x00" * (pad * 2) and data[pad * 2:] == audio
+
+
+def test_lead_silence_ignores_broken_file(main, tmp_path, capsys):
+    p = tmp_path / "bad.wav"
+    p.write_bytes(b"not a wav")
+    main._pad_lead_silence(str(p), 400)
+    assert p.read_bytes() == b"not a wav" and "Тиша" in capsys.readouterr().out

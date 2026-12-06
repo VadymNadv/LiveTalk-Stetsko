@@ -31,6 +31,27 @@ body {
   -webkit-font-smoothing: antialiased;
 }
 
+/* Кіоск у музеї: без виділення тексту, «лупи» й масштабування подвійним дотиком */
+body {
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+  touch-action: manipulation;
+  overscroll-behavior: none;
+}
+img, video { -webkit-user-drag: none; }
+
+/* Поки йде відповідь — прозора шторка над усією сторінкою, дотики нікуди не доходять */
+.freeze {
+  position: fixed;
+  inset: 0;
+  z-index: 1000;
+  background: transparent;
+  touch-action: none;
+  cursor: default;
+}
+.page.is-busy .transcript { overflow: hidden; }
+
 .sr-only {
   position: absolute; width: 1px; height: 1px; overflow: hidden;
   clip: rect(0 0 0 0); white-space: nowrap;

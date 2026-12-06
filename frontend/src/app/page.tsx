@@ -19,6 +19,12 @@ const PERSONA_ID = process.env.NEXT_PUBLIC_PERSONA_ID || 'stetsko';
 
 const TYPE_SPEED = 42; // символів за секунду, «друкарська машинка» для відповідей
 
+// Захист для музею: поки йде відповідь, сторінка не реагує ні на що
+const COOLDOWN_MS = 1500;      // ще трохи «заморожено» після відповіді — щоб не тиснули одразу знову
+const WATCHDOG_MS = 90_000;    // якщо відповідь «застрягла» без жодних подій — розморозити
+const MIN_RECORD_MS = 600;     // коротші натискання — випадкові, не надсилаємо
+const MAX_RECORD_MS = 20_000;  // довше — зупиняємо запис самі
+
 type Persona = {
   id: string;
   name: string;
@@ -92,6 +98,7 @@ export default function ZhyvaIstoriya() {
   const [photoUrl, setPhotoUrl] = useState<string | null>(null);
   const [videoUrl, setVideoUrl] = useState<string | null>(null);
   const [clipUrl, setClipUrl] = useState<string | null>(null); // німий кліп, поки звучить потоковий голос
+  const [cooldown, setCooldown] = useState(false);
   const [isConnected, setIsConnected] = useState(false);
   const [persona, setPersona] = useState<Persona | null>(null);
   const [personaName, setPersonaName] = useState('');
@@ -106,6 +113,11 @@ export default function ZhyvaIstoriya() {
   const stopRequested = useRef(false); // кнопку відпустили раніше, ніж мікрофон увімкнувся
   const clipsRef = useRef<string[]>([]);
   const playerRef = useRef<StreamPlayer | null>(null);
+  const lastActivity = useRef(0);       // для запобіжника: коли востаннє щось відбувалось
+  const recordStart = useRef(0);
+  const recordTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const busyRef = useRef(false);
+  const touch = () => { lastActivity.current = Date.now(); };
   statusRef.current = status;
 
   const addMessage = (role: Message['role'], text: string) =>
@@ -134,6 +146,8 @@ export default function ZhyvaIstoriya() {
     setStatusMsg('');
     setVideoUrl(null);
     setClipUrl(null);
+    setCooldown(true);
+    setTimeout(() => setCooldown(false), COOLDOWN_MS);
   };
 
   // випадковий кліп, по змозі не той самий, що щойно грав
@@ -148,10 +162,12 @@ export default function ZhyvaIstoriya() {
   if (!playerRef.current) {
     playerRef.current = new StreamPlayer({
       onStart: () => {
+        touch();
         setStatus('speaking');
         setStatusMsg('');
         setClipUrl(pickClip());
       },
+      onSentence: touch,
       onDone: finishSpeaking,
       onBlocked: () => setStatusMsg('Торкніться портрета, щоб увімкнути звук'),
     });
@@ -166,6 +182,7 @@ export default function ZhyvaIstoriya() {
     ws.onopen = () => { setIsConnected(true); setStatusMsg(''); };
 
     ws.onmessage = (event) => {
+      touch();
       const data = JSON.parse(event.data);
       switch (data.type) {
         case 'greeting':
@@ -243,7 +260,7 @@ export default function ZhyvaIstoriya() {
   }, [connect]);
 
   const startRecording = async () => {
-    if (statusRef.current !== 'idle' || !isConnected) return;
+    if (statusRef.current !== 'idle' || busyRef.current || !isConnected) return;
     statusRef.current = 'listening';
     stopRequested.current = false;
     setStatus('listening');
@@ -259,17 +276,28 @@ export default function ZhyvaIstoriya() {
       recorder.ondataavailable = (e) => { if (e.data.size > 0) audioChunksRef.current.push(e.data); };
       recorder.onstop = () => {
         stream.getTracks().forEach(t => t.stop());
+        if (recordTimer.current) clearTimeout(recordTimer.current);
+        if (Date.now() - recordStart.current < MIN_RECORD_MS) {
+          // випадкове коротке натискання — нічого не надсилаємо
+          setStatus('idle');
+          setStatusMsg('Утримуйте кнопку, поки говорите, і відпустіть наприкінці.');
+          return;
+        }
         const blob = new Blob(audioChunksRef.current, { type: 'audio/webm' });
         const reader = new FileReader();
         reader.onload = () => {
           const base64 = (reader.result as string).split(',')[1];
           playerRef.current?.reset(); // нова відповідь — нова черга речень
           wsRef.current?.send(JSON.stringify({ type: 'audio', audio: base64 }));
+          touch();
+          statusRef.current = 'processing';
           setStatus('processing');
         };
         reader.readAsDataURL(blob);
       };
       recorder.start();
+      recordStart.current = Date.now();
+      recordTimer.current = setTimeout(() => { if (recorder.state === 'recording') recorder.stop(); }, MAX_RECORD_MS);
       if (stopRequested.current) recorder.stop();
     } catch {
       setStatus('idle');
@@ -283,9 +311,11 @@ export default function ZhyvaIstoriya() {
   };
 
   const askText = (text: string) => {
-    if (statusRef.current !== 'idle' || !isConnected) return;
+    if (statusRef.current !== 'idle' || busyRef.current || !isConnected) return;
     playerRef.current?.reset();
     wsRef.current?.send(JSON.stringify({ type: 'text', text }));
+    touch();
+    statusRef.current = 'processing';
     setStatus('processing');
     setStatusMsg('');
   };
@@ -293,6 +323,7 @@ export default function ZhyvaIstoriya() {
   // Пробіл — та сама кнопка запису (зручно на кіоску з клавіатурою)
   useEffect(() => {
     const down = (e: KeyboardEvent) => {
+      if (busyRef.current) { e.preventDefault(); e.stopPropagation(); return; } // під час відповіді — жодних клавіш
       if (e.code !== 'Space' || e.repeat) return;
       if ((e.target as HTMLElement)?.closest('button, input, textarea')) return;
       e.preventDefault();
@@ -303,14 +334,37 @@ export default function ZhyvaIstoriya() {
       e.preventDefault();
       stopRecording();
     };
-    window.addEventListener('keydown', down);
-    window.addEventListener('keyup', up);
-    return () => { window.removeEventListener('keydown', down); window.removeEventListener('keyup', up); };
+    window.addEventListener('keydown', down, true);
+    window.addEventListener('keyup', up, true);
+    return () => { window.removeEventListener('keydown', down, true); window.removeEventListener('keyup', up, true); };
   });
+
+  // Кіоск: без контекстного меню (довге натискання на сенсорі) і без перетягування картинок
+  useEffect(() => {
+    const block = (e: Event) => e.preventDefault();
+    window.addEventListener('contextmenu', block);
+    window.addEventListener('dragstart', block);
+    return () => { window.removeEventListener('contextmenu', block); window.removeEventListener('dragstart', block); };
+  }, []);
+
+  // Запобіжник: якщо відповідь зависла (обірвався звук, бекенд мовчить) — розморозити
+  useEffect(() => {
+    if (status !== 'processing' && status !== 'speaking') return;
+    const t = setInterval(() => {
+      if (Date.now() - lastActivity.current < WATCHDOG_MS) return;
+      playerRef.current?.stop();
+      finishSpeaking();
+      setStatusMsg('Відповідь не надійшла. Спробуйте запитати ще раз.');
+    }, 5000);
+    return () => clearInterval(t);
+  }, [status]);
 
   const isRecording = status === 'listening';
   const isProcessing = status === 'processing';
   const isSpeaking = status === 'speaking';
+  // «заморожено»: відповідь готується, звучить або щойно закінчилась
+  const busy = isProcessing || isSpeaking || cooldown;
+  busyRef.current = busy;
   const shortName = persona?.short_name || personaName.split(' ').slice(-1)[0] || '';
   const speaker = transcriptName(personaName || persona?.name || '');
   const lastPersonaId = [...messages].reverse().find(m => m.role === 'persona')?.id;
@@ -329,7 +383,17 @@ export default function ZhyvaIstoriya() {
   })();
 
   return (
-    <div className="page">
+    <div className={`page ${busy ? 'is-busy' : ''}`}>
+      {/* Під час відповіді — прозора «шторка» над усією сторінкою: дотики нікуди не доходять.
+          Дотик лише повторює спробу ввімкнути звук, якщо браузер його заблокував. */}
+      {busy && (
+        <div
+          className="freeze"
+          aria-hidden
+          onClick={() => { videoRef.current?.play().catch(() => {}); playerRef.current?.resume(); }}
+          onTouchEnd={(e) => { e.preventDefault(); videoRef.current?.play().catch(() => {}); playerRef.current?.resume(); }}
+        />
+      )}
       {/* ── Постать ── */}
       <aside className="sitter">
         <p className="project">Жива історія</p>
@@ -337,7 +401,7 @@ export default function ZhyvaIstoriya() {
         <figure className={`print ${isRecording ? 'is-recording' : ''} ${isSpeaking ? 'is-speaking' : ''}`}>
           <div className="print-image" onClick={() => { videoRef.current?.play(); playerRef.current?.resume(); }}>
             {photoUrl && <img src={photoUrl} alt={personaName} className="print-media" />}
-            {videoUrl && <video ref={videoRef} className="print-media print-video" playsInline autoPlay />}
+            {videoUrl && <video ref={videoRef} className="print-media print-video" playsInline autoPlay onTimeUpdate={touch} />}
             {clipUrl && !videoUrl && (
               <video
                 key={clipUrl}
@@ -402,7 +466,7 @@ export default function ZhyvaIstoriya() {
               <ul>
                 {persona.suggestions.map(s => (
                   <li key={s}>
-                    <button type="button" onClick={() => askText(s)} disabled={status !== 'idle' || !isConnected}>
+                    <button type="button" onClick={() => askText(s)} disabled={busy || status !== 'idle' || !isConnected}>
                       {s}
                     </button>
                   </li>
@@ -421,7 +485,7 @@ export default function ZhyvaIstoriya() {
             onMouseLeave={stopRecording}
             onTouchStart={(e) => { e.preventDefault(); startRecording(); }}
             onTouchEnd={stopRecording}
-            disabled={!isConnected || isProcessing || isSpeaking}
+            disabled={!isConnected || busy}
             aria-label={isRecording ? 'Відпустіть, щоб надіслати запитання' : 'Утримуйте, щоб поставити запитання голосом'}
           >
             <MicIcon />
